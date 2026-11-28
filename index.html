@@ -72,6 +72,8 @@ select{background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding
 .body li{margin:.25em 0}
 .body li::marker{color:var(--mu)}
 .body a{color:var(--ac);text-underline-offset:3px}
+.generated-image{display:block;width:min(100%,640px);height:auto;border:1px solid var(--ln);border-radius:12px;margin:10px 0;background:var(--sd)}
+.image-status{color:var(--mu);font-size:13px;margin:8px 0}
 .body code{font:13.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--sd);padding:2px 5px;border-radius:5px}
 .code{border:1px solid var(--ln);border-radius:8px;overflow:hidden;background:var(--sf)}
 .ch{display:flex;justify-content:space-between;align-items:center;padding:3px 6px 3px 12px;background:var(--sd);font-size:12.5px;color:var(--mu)}
@@ -121,6 +123,8 @@ dialog textarea{min-height:80px;resize:vertical}
 .box{padding-left:7px}
 #web{width:38px;height:38px;display:grid;place-items:center;flex:none}
 #web.on{color:var(--ac);background:color-mix(in srgb,var(--ac) 14%,transparent)}
+#imageGen{width:38px;height:38px;display:grid;place-items:center;flex:none;font-size:22px;color:var(--ac)}
+#imageGen:disabled{opacity:.35;cursor:wait}
 .scrim{display:none}
 @media(max-width:820px){
 aside{position:fixed;inset:0 auto 0 0;z-index:20;transform:translateX(-103%);width:min(300px,86vw)}
@@ -155,6 +159,7 @@ select{max-width:128px}
  <div class="comp">
   <div class="box">
    <button class="ib" id="web" aria-label="Search the web" aria-pressed="true" title="Search the web" data-ic="globe"></button>
+   <button class="ib" id="imageGen" aria-label="Generate image" title="Generate image">✦</button>
    <textarea id="in" rows="1" placeholder="Message Parley" aria-label="Message"></textarea>
    <button id="go" aria-label="Send" disabled></button>
   </div>
@@ -1135,6 +1140,100 @@ async function reply(){
  c.fin();
 }
 
+/* =========================================================
+   IMAGE GENERATION
+   ========================================================= */
+const imageBtn=$('#imageGen');
+
+function extractImageUrl(data){
+ const item=data?.data?.[0]||data?.images?.[0]||data?.result||data;
+ if(typeof item==='string')return item;
+ if(item?.url)return item.url;
+ if(item?.image_url)return item.image_url;
+ if(item?.image)return item.image;
+ if(item?.b64_json)return 'data:image/png;base64,'+item.b64_json;
+ if(typeof data?.url==='string')return data.url;
+ return '';
+}
+
+async function requestImage(prompt){
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),120000);
+ try{
+  const endpoint=String(cfg.imageEndpoint||'').trim();
+  const mind= mindUrl();
+  const candidates=[];
+  if(endpoint)candidates.push({url:endpoint,body:{model:'flux',prompt,n:1,size:'1024x1024'}});
+  if(mind)candidates.push({url:mind+'/v1/images/generations',body:{model:'flux',prompt,n:1,size:'1024x1024'}});
+  let lastError='No image provider responded.';
+  for(const candidate of candidates){
+   try{
+    const res=await fetch(candidate.url,{
+     method:'POST',
+     headers:{'Content-Type':'application/json'},
+     body:JSON.stringify(candidate.body),
+     signal:controller.signal
+    });
+    if(!res.ok){
+     const detail=(await res.text().catch(()=>'' )).slice(0,180);
+     throw new Error('Image endpoint returned '+res.status+(detail?' — '+detail:''));
+    }
+    const data=await res.json();
+    const url=extractImageUrl(data);
+    if(!url)throw new Error('The image endpoint returned no image URL or base64 image.');
+    if(!/^https:\/\//i.test(url)&&!/^data:image\//i.test(url)){
+     throw new Error('The image endpoint returned an unsupported image URL.');
+    }
+    return url;
+   }catch(err){
+    if(controller.signal.aborted)throw new Error('Image generation timed out.');
+    lastError=err.message||String(err);
+   }
+  }
+
+  // Public fallback: Pollinations image URL. This is a provider fallback,
+  // not a locally trained or self-hosted image model.
+  const fallback='https://image.pollinations.ai/prompt/'+encodeURIComponent(prompt)+'?width=1024&height=1024&nologo=true';
+  return fallback;
+ }finally{
+  clearTimeout(timer);
+ }
+}
+
+async function generateImage(prompt){
+ if(busy)return;
+ const p=String(prompt||'').trim();
+ if(!p)return;
+ if(!cur){
+  cur={id:uid(),title:'Image: '+p.slice(0,42),msgs:[],updatedAt:Date.now()};
+  chats.unshift(cur);
+ }
+ cur.msgs.push({role:'user',content:'Generate an image: '+p});
+ const msg={role:'assistant',content:'',imageStatus:'Creating your image…',imagePrompt:p};
+ cur.msgs.push(msg);
+ save();
+ renderList();
+ renderThread();
+ imageBtn.disabled=true;
+ try{
+  msg.imageUrl=await requestImage(p);
+  msg.imageStatus='';
+ }catch(err){
+  msg.imageStatus='';
+  msg.error='Image generation failed: '+(err?.message||'Unknown error')+'. Check the image endpoint or try again.';
+ }finally{
+  imageBtn.disabled=false;
+  save();
+  renderThread();
+  renderList();
+ }
+}
+
+imageBtn?.addEventListener('click',()=>{
+ const prompt=window.prompt('Describe the image you want Parley AI to generate:');
+ if(prompt?.trim())generateImage(prompt.trim());
+});
+
 function stop(){
  if(ctl&&!ctl.done){
   ctl.stop=true;
@@ -1352,6 +1451,7 @@ const openCfg=()=>{
  $('#customStyle').value=cfg.customStyle||'';
  $('#sys').value=cfg.sys||'';
  $('#mu').value=cfg.mindUrl||'';
+ $('#imageEndpoint').value=cfg.imageEndpoint||'';
  dlg.showModal();
 };
 
@@ -1365,6 +1465,7 @@ $('#ok').onclick=()=>{
  cfg.customStyle=$('#customStyle').value.trim();
  cfg.sys=$('#sys').value;
  cfg.mindUrl=$('#mu').value.trim();
+ cfg.imageEndpoint=$('#imageEndpoint').value.trim();
 
  saveCfg();
  dlg.close();
