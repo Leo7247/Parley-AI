@@ -827,8 +827,16 @@ async function chatFree(url,model,messages,stream,ab,ms){
 
  if(!r.ok){
   let d='';
-  try{d=(await r.text()).replace(/\s+/g,' ').slice(0,140)}catch{}
-  throw new Error(r.status===429?'the free service is busy. Wait a few seconds':'the service returned '+r.status+(d?' ('+d+')':''));
+  try{d=(await r.text()).replace(/\s+/g,' ').slice(0,500)}catch{}
+  const err=new Error(
+   r.status===429?'the free service is busy. Wait a few seconds':
+   'the service returned '+r.status+(d?' ('+d+')':'')
+  );
+  err.status=r.status;
+  err.retryAfter=r.headers.get('Retry-After')||'';
+  const retryMatch=d.match(/retry\\s+after\\s+(\\d+)\\s*s/i);
+  if(!err.retryAfter&&retryMatch)err.retryAfter=retryMatch[1];
+  throw err;
  }
  return r;
 }
@@ -1130,10 +1138,56 @@ async function reply(){
    ...hist.map(x=>({role:x.role,content:x.content}))
   ];
 
-  for await(const t of sse(
-   await chatFree(url,model,messages,true,c.ab,ms),
-   c
-  )){
+  /* Recover from temporary upstream limits without changing the user's
+     saved model selection. Retry the selected model, then try another
+     currently available free text model if the provider remains busy. */
+  const requestWithRecovery=async()=>{
+   let lastError;
+   const waitForRetry=async(error)=>{
+    let seconds=Number(error?.retryAfter);
+    if(!Number.isFinite(seconds)||seconds<=0){
+     const match=String(error?.message||'').match(/retry\\s+after\\s+(\\d+)\\s*s/i);
+     seconds=match?Number(match[1]):10;
+    }
+    seconds=Math.max(1,Math.min(20,seconds));
+    stat(el(),'AI service is busy — retrying in '+seconds+' seconds…');
+    await new Promise(resolve=>setTimeout(resolve,seconds*1000));
+    if(c.stop)throw new Error('Request stopped');
+   };
+
+   try{
+    return await chatFree(url,model,messages,true,c.ab,ms);
+   }catch(error){
+    lastError=error;
+   }
+
+   if(c.stop)throw lastError;
+   if(lastError?.status===429||lastError?.status===503){
+    await waitForRetry(lastError);
+    try{
+     return await chatFree(url,model,messages,true,c.ab,ms);
+    }catch(error){
+     lastError=error;
+    }
+   }
+
+   if(c.stop)throw lastError;
+   if(lastError?.status===429||lastError?.status===503){
+    const alternatives=FREE.filter(item=>item?.[0]&&item[0]!==model);
+    const alternative=alternatives[0];
+    if(alternative){
+     stat(el(),'Primary model is still busy — trying '+alternative[1]+'…');
+     try{
+      return await chatFree(url,alternative[0],messages,true,c.ab,ms);
+     }catch(error){
+      lastError=error;
+     }
+    }
+   }
+   throw lastError;
+  };
+
+  for await(const t of sse(await requestWithRecovery(),c)){
    push(t);
   }
 
