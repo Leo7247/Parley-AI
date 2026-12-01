@@ -203,6 +203,11 @@ select{max-width:128px}
  </label>
  <input id="mu" autocomplete="off" spellcheck="false" placeholder="https://parley-mind.leolam6367.workers.dev">
 
+ <label for="imageEndpoint">Image generation endpoint
+  <small>Optional image API endpoint. Leave blank to use the configured Parley Mind or public fallback.</small>
+ </label>
+ <input id="imageEndpoint" autocomplete="off" spellcheck="false" placeholder="https://your-image-endpoint.example/v1/images/generations">
+
  <div class="row">
   <button class="btn d" id="wipe">Delete all chats</button>
   <button class="btn p" id="ok">Save settings</button>
@@ -212,8 +217,9 @@ select{max-width:128px}
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.2.0/firebase-app.js";
 import {
- getAuth, GoogleAuthProvider, signInWithRedirect, signOut,
- onAuthStateChanged, getRedirectResult, setPersistence, browserLocalPersistence
+ getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut,
+ onAuthStateChanged, getRedirectResult, setPersistence, browserLocalPersistence,
+ browserSessionPersistence
 } from "https://www.gstatic.com/firebasejs/13.2.0/firebase-auth.js";
 import {
  getFirestore, collection, doc, getDocs, setDoc, deleteDoc, onSnapshot
@@ -281,10 +287,12 @@ let cfg=Object.assign({
  web:true,
  nickname:PARLEY_IDENTITY.defaultNickname,
  style:'default',
- customStyle:''
+ customStyle:'',
+ imageEndpoint:''
 },ls.g('pl.cfg',{}));
 
 /* Migrate settings from older versions */
+if(typeof cfg.imageEndpoint!=='string')cfg.imageEndpoint='';
 if(!cfg.nickname)cfg.nickname=PARLEY_IDENTITY.defaultNickname;
 if(!['default','polite','moderate','rude','custom'].includes(cfg.style))cfg.style='default';
 if(typeof cfg.customStyle!=='string')cfg.customStyle='';
@@ -537,28 +545,64 @@ function localFallbackForUser(uid){
 /* =========================================================
    GOOGLE SIGN-IN
    ========================================================= */
+let googleSignInPending=false;
+
 accountBtn?.addEventListener('click',async()=>{
+ if(googleSignInPending)return;
+ googleSignInPending=true;
+ if(accountBtn)accountBtn.disabled=true;
+
  try{
   if(fbUser){
    if(!confirm('Sign out? Your cloud conversations will stay saved.'))return;
    await signOut(auth);
+   setCloudStatus('Signed out — guest chats are stored on this device');
   }else{
-   setCloudStatus('Opening Google sign-in…');
-   await setPersistence(auth,browserLocalPersistence);
-   await signInWithRedirect(auth,googleProvider);
+   setCloudStatus('Preparing Google sign-in…');
+
+   /* Prefer durable local persistence; fall back to session persistence
+      when the browser blocks local auth storage. */
+   try{
+    await setPersistence(auth,browserLocalPersistence);
+   }catch(persistenceError){
+    console.warn('Local Firebase persistence unavailable; using session persistence:',persistenceError);
+    await setPersistence(auth,browserSessionPersistence);
+   }
+
+   /* Redirect is more reliable on iPhone/iPad touch browsers.
+      Popup sign-in is more convenient on desktop browsers. */
+   const useRedirect=matchMedia('(pointer:coarse)').matches;
+   if(useRedirect){
+    setCloudStatus('Redirecting to Google…');
+    await signInWithRedirect(auth,googleProvider);
+   }else{
+    setCloudStatus('Opening Google sign-in…');
+    await signInWithPopup(auth,googleProvider);
+    setCloudStatus('Google account connected — loading your conversations…');
+   }
   }
  }catch(e){
   console.error('Google sign-in:',e);
-  setCloudStatus('Sign-in failed: '+(e.code||e.message||'unknown error'));
-  alert(e.message||'Google sign-in failed');
+  const code=e?.code||'';
+  const message=e?.message||'Google sign-in failed';
+  setCloudStatus('Sign-in failed: '+(code||message));
+  alert(message);
+ }finally{
+  googleSignInPending=false;
+  if(accountBtn)accountBtn.disabled=false;
  }
 });
 
 onAuthStateChanged(auth,user=>{
- switchFirebaseUser(user);
+ Promise.resolve(switchFirebaseUser(user)).catch(e=>{
+  console.error('Firebase account initialization:',e);
+  setCloudStatus('Account connected, but chat sync could not start.');
+ });
 });
 
-getRedirectResult(auth).catch(e=>{
+getRedirectResult(auth).then(result=>{
+ if(result?.user)setCloudStatus('Google sign-in successful — loading your conversations…');
+}).catch(e=>{
  console.error('Google redirect result:',e);
  setCloudStatus('Google sign-in could not be completed: '+(e.code||e.message||'unknown error'));
 });
@@ -1452,7 +1496,10 @@ const openCfg=()=>{
  $('#sys').value=cfg.sys||'';
  $('#mu').value=cfg.mindUrl||'';
  $('#imageEndpoint').value=cfg.imageEndpoint||'';
- dlg.showModal();
+ const custom=$('#style').value==='custom';
+ $('#customStyle').disabled=!custom;
+ $('#customStyle').style.opacity=custom?'1':'.65';
+ if(!dlg.open)dlg.showModal();
 };
 
 $('#cfg').onclick=openCfg;
@@ -1464,7 +1511,7 @@ $('#ok').onclick=()=>{
  cfg.style=$('#style').value;
  cfg.customStyle=$('#customStyle').value.trim();
  cfg.sys=$('#sys').value;
- cfg.mindUrl=$('#mu').value.trim();
+ cfg.mindUrl=$('#mu').value.trim().replace(/\/+$/,'');
  cfg.imageEndpoint=$('#imageEndpoint').value.trim();
 
  saveCfg();
